@@ -9,6 +9,9 @@
           <button @click="handleChange('functionnode', {schemaName})">查询functionnode</button>
         </div>
         <div class="row-item">
+          查询系统配置：<button @click="handleChange('systemSetting')">查询系统配置</button>
+        </div>
+        <div class="row-item">
             查询业务数据：<input type="text" name="bizObject" v-model="bizObjectId" placeholder="bizObjectId"
           @change="handleChange(`${bizObjectKey}`, {schemaCode}, {bizObjectId})">
           <button @click="handleChange(`${bizObjectKey}`, {schemaCode}, {bizObjectId})">查询bizObject</button>  
@@ -356,6 +359,7 @@
           listViewSetting:`select  * from h_publishedlistviewsetting where schemacode='{schemaCode}'`,
           trigger:`select  * from h_trigger where schemacode='{schemaCode}'`,
           bizObjectSchema:`select  SchemaCode,  (select displayname from h_functionnode where h_functionnode.code=schemacode)  DisplayName,CreatedTime,ModifiedTime, ExtractValue(Content, '/BizObjectSchema/Properties/PropertySchema/ChildSchema/BizObjectSchema/DisplayName') ChildSchemaNames ,ExtractValue(Content, '/BizObjectSchema/Properties/PropertySchema/ChildSchema/BizObjectSchema/SchemaCode') ChildSchemaCodes,Content  from h_publishedbizobjectschema where schemacode='{schemaCode}' or ChildSchemas like '%{schemaCode}%'`,
+          systemSetting:`select * from h_customsetting where SettingName in ('NX','FormV3','MobileV3')`,
 
         }
       };
@@ -410,6 +414,9 @@
       window.__hzyFormat = () => this.formatCodeWhenReady();
       window.__hzyDebug = key => this.debugContent(key || 'BehindCode');
 
+      //顶部查询面板支持左右拖动
+      this.enableHorizontalDrag(document.querySelector('.container.fixed-top'));
+
       const pathname =  window.location.pathname;
       console.log(pathname);
       if(pathname ==="/user/login"){
@@ -432,6 +439,60 @@
 
     },
     methods: {
+      //让顶部查询面板可以左右拖动（在输入框、按钮上按下不触发）
+      enableHorizontalDrag(el) {
+        if (!el) {
+          return;
+        }
+        let dragging = false;
+        let startX = 0;
+        let startLeft = 0;
+        let pointerId = null;
+
+        el.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0) {
+            return;
+          }
+          //输入框、按钮上按下时保留原来的交互
+          if (e.target.closest('input, button, textarea, select, a, [data-no-drag]')) {
+            return;
+          }
+          const rect = el.getBoundingClientRect();
+          dragging = true;
+          startX = e.clientX;
+          startLeft = rect.left;
+          pointerId = e.pointerId;
+          //从 right 定位切换成 left 定位，避免拖动时跳动
+          el.style.left = rect.left + 'px';
+          el.style.right = 'auto';
+          el.classList.add('hzy-dragging');
+          el.setPointerCapture(pointerId);
+          e.preventDefault();
+        });
+
+        el.addEventListener('pointermove', (e) => {
+          if (!dragging || e.pointerId !== pointerId) {
+            return;
+          }
+          const maxLeft = Math.max(0, window.innerWidth - el.offsetWidth);
+          const left = Math.max(0, Math.min(startLeft + (e.clientX - startX), maxLeft));
+          el.style.left = left + 'px';
+        });
+
+        const stopDrag = (e) => {
+          if (!dragging || e.pointerId !== pointerId) {
+            return;
+          }
+          dragging = false;
+          el.classList.remove('hzy-dragging');
+          if (el.hasPointerCapture(pointerId)) {
+            el.releasePointerCapture(pointerId);
+          }
+          pointerId = null;
+        };
+        el.addEventListener('pointerup', stopDrag);
+        el.addEventListener('pointercancel', stopDrag);
+      },
       //从 token 字符串中解析过期时间（毫秒）
       getTokenExpire(value) {
         try {
@@ -960,6 +1021,22 @@
   .fixed-top {
     position: fixed;
     top: 0;
+  }
+  /* 顶部查询面板：可左右拖动 */
+  .container.fixed-top {
+    cursor: grab;
+    touch-action: none;
+  }
+  .container.fixed-top.hzy-dragging {
+    cursor: grabbing;
+    user-select: none;
+  }
+  .container.fixed-top input,
+  .container.fixed-top button,
+  .container.fixed-top textarea,
+  .container.fixed-top select,
+  .container.fixed-top a {
+    cursor: auto;
   }
   .query-row { 
     display: flex;
