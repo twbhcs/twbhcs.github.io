@@ -42,13 +42,26 @@
 <script  type="module" id="xjs">
 // import mqtt from 'mqtt';
 
-  // ==================== 右侧悬浮代码面板 ====================
-  // 每段自定义代码登记成右侧一个小图标，点击后在遮罩里大屏查看/复制
+  // ==================== 自定义代码悬浮面板 ====================
+  // 结果可能有多条（多个 formSetting），每条里又有多段 <string> 代码：
+  // 全部登记到右侧一个入口，点开后左边分组列表、右边大屏查看/复制/下载。
 
-  const CODE_ENTRIES = new Map(); // id -> { key, index, total, code, seenAt }
+  const CODE_ENTRIES = new Map(); // id -> entry
+  const CODE_BLOCK_CACHE = new WeakMap(); // codeEl -> { raw, blocks }
+  const SCOPE_CACHE = new WeakMap(); // labelEl -> { order, label }
   let codeRailEl = null;
   let codeModalEl = null;
   let codeRailSig = '';
+
+  // 内容哈希：多条结果常常共享同一份代码，用它去重
+  function codeHash(text) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i);
+      hash = (hash * 0x01000193) >>> 0;
+    }
+    return text.length.toString(36) + ':' + hash.toString(36);
+  }
 
   function clearCodeEntries() {
     CODE_ENTRIES.clear();
@@ -56,14 +69,35 @@
     renderCodeRail();
   }
 
-  function syncCodeEntries(key, blocks) {
+  /**
+   * 登记一条结果里的代码段。
+   * 相同内容只保留一个条目（去重），用 scopes 记录出现在哪些结果行里。
+   */
+  function syncCodeEntries(key, blocks, scope) {
     const now = Date.now();
     blocks.forEach((code, index) => {
-      CODE_ENTRIES.set(key + '#' + index, { key, index, total: blocks.length, code, seenAt: now });
-    });
-    // 同一个 key 之前分过更多段时，把多出来的清掉
-    Array.from(CODE_ENTRIES.entries()).forEach(([id, entry]) => {
-      if (entry.key === key && entry.index >= blocks.length) CODE_ENTRIES.delete(id);
+      let id = key + '|' + codeHash(code);
+      let entry = CODE_ENTRIES.get(id);
+      if (entry && entry.code !== code) {
+        // 哈希撞车（极小概率）时用段序号再区分一次
+        id += '|' + index;
+        entry = CODE_ENTRIES.get(id);
+      }
+      if (!entry) {
+        CODE_ENTRIES.set(id, {
+          id, key, index, total: blocks.length, code,
+          scopeOrder: scope.order, scopeLabel: scope.label,
+          scopes: [scope.label], seenAt: now
+        });
+        return;
+      }
+      entry.seenAt = now;
+      entry.total = Math.max(entry.total, blocks.length);
+      if (entry.scopes.indexOf(scope.label) === -1) entry.scopes.push(scope.label);
+      if (scope.order < entry.scopeOrder) {
+        entry.scopeOrder = scope.order;
+        entry.scopeLabel = scope.label;
+      }
     });
     pruneCodeEntries();
     renderCodeRail();
@@ -77,6 +111,14 @@
     });
   }
 
+  // 展示顺序：结果行 -> 后台代码/前端代码 -> 段序号
+  function sortedCodeEntries() {
+    const rank = key => key === 'BehindCode' ? 0 : key === 'NewJsCode' ? 1 : 2;
+    return Array.from(CODE_ENTRIES.values()).sort((a, b) =>
+      a.scopeOrder - b.scopeOrder || rank(a.key) - rank(b.key) || a.index - b.index
+    );
+  }
+
   function codeEntryName(entry) {
     if (entry.key === 'BehindCode') return '后台代码 BehindCode';
     if (entry.key === 'NewJsCode') return '前端代码 NewJsCode';
@@ -84,12 +126,9 @@
   }
 
   function codeEntryTitle(entry) {
-    return codeEntryName(entry) + (entry.total > 1 ? ' · 第 ' + (entry.index + 1) + '/' + entry.total + ' 段' : '');
-  }
-
-  function codeEntryBtnText(entry) {
-    const prefix = entry.key === 'BehindCode' ? '后台' : entry.key === 'NewJsCode' ? '前端' : entry.key;
-    return prefix + (entry.total > 1 ? (entry.index + 1) : '');
+    const seg = entry.total > 1 ? ' · 第 ' + (entry.index + 1) + '/' + entry.total + ' 段' : '';
+    const dup = entry.scopes.length > 1 ? ' · 重复 ' + entry.scopes.length + ' 处' : '';
+    return codeEntryName(entry) + seg + dup;
   }
 
   function renderCodeRail() {
@@ -99,28 +138,31 @@
       document.body.appendChild(codeRailEl);
       codeRailSig = '';
     }
-    const entries = Array.from(CODE_ENTRIES.values());
-    const sig = entries.map(e => e.key + e.index + ':' + e.code.length).join('|');
-    if (sig === codeRailSig) {
-      codeRailEl.style.display = entries.length ? 'flex' : 'none';
+    const entries = sortedCodeEntries();
+    if (!entries.length) {
+      codeRailSig = '';
+      codeRailEl.style.display = 'none';
       return;
     }
-    codeRailSig = sig;
-    codeRailEl.innerHTML = '';
-    entries.forEach(entry => {
+    const sig = entries.map(e => e.id + ':' + e.scopes.length).join('|');
+    if (sig !== codeRailSig) {
+      codeRailSig = sig;
+      codeRailEl.innerHTML = '';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'hzy-rail-btn';
-      btn.textContent = codeEntryBtnText(entry);
-      btn.title = codeEntryTitle(entry) + '（' + entry.code.length + ' 字符）';
-      btn.addEventListener('click', () => openCodeModal(entry));
+      btn.textContent = '代码 (' + entries.length + ')';
+      btn.title = '查看 ' + entries.length + ' 段自定义代码';
+      btn.addEventListener('click', openCodeModal);
       codeRailEl.appendChild(btn);
-    });
-    codeRailEl.style.display = entries.length ? 'flex' : 'none';
+    }
+    codeRailEl.style.display = 'flex';
   }
 
-  function openCodeModal(entry) {
+  function openCodeModal() {
     closeCodeModal();
+    const entries = sortedCodeEntries();
+    if (!entries.length) return;
 
     const mask = document.createElement('div');
     mask.className = 'hzy-code-modal';
@@ -128,47 +170,126 @@
     const panel = document.createElement('div');
     panel.className = 'hzy-code-panel';
 
+    // ---- 顶部标题栏 ----
     const head = document.createElement('div');
     head.className = 'hzy-code-head';
 
     const title = document.createElement('span');
     title.className = 'hzy-title';
-    title.textContent = codeEntryTitle(entry) + ' · ' + entry.code.length + ' 字符';
-
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.textContent = '复制全部';
-    copyBtn.addEventListener('click', () => {
-      copyText(entry.code, () => {
-        copyBtn.textContent = '已复制';
-        setTimeout(() => { copyBtn.textContent = '复制全部'; }, 1500);
-      });
-    });
+    title.textContent = '自定义代码 · 共 ' + entries.length + ' 段';
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.textContent = '关闭';
     closeBtn.addEventListener('click', closeCodeModal);
 
+    head.appendChild(title);
+    head.appendChild(closeBtn);
+
+    // ---- 左侧分组列表 / 右侧代码区 ----
+    const content = document.createElement('div');
+    content.className = 'hzy-code-content';
+
+    const list = document.createElement('div');
+    list.className = 'hzy-code-list';
+
+    const main = document.createElement('div');
+    main.className = 'hzy-code-main';
+
+    const subhead = document.createElement('div');
+    subhead.className = 'hzy-code-subhead';
+
+    const subTitle = document.createElement('span');
+    subTitle.className = 'hzy-sub-title';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.textContent = '复制全部';
+
+    const downloadBtn = document.createElement('button');
+    downloadBtn.type = 'button';
+    downloadBtn.textContent = '下载';
+
+    subhead.appendChild(subTitle);
+    subhead.appendChild(copyBtn);
+    subhead.appendChild(downloadBtn);
+
     const body = document.createElement('textarea');
     body.className = 'hzy-code-body';
     body.readOnly = true;
     body.spellcheck = false;
-    body.value = entry.code;
 
-    head.appendChild(title);
-    head.appendChild(copyBtn);
-    head.appendChild(closeBtn);
+    main.appendChild(subhead);
+    main.appendChild(body);
+    content.appendChild(list);
+    content.appendChild(main);
     panel.appendChild(head);
-    panel.appendChild(body);
+    panel.appendChild(content);
     mask.appendChild(panel);
+
+    let activeItem = null;
+    const select = (entry, item) => {
+      subTitle.textContent = (entry.scopeLabel ? entry.scopeLabel + ' · ' : '') +
+        codeEntryTitle(entry) + ' · ' + entry.code.length + ' 字符';
+      subTitle.title = subTitle.textContent;
+      body.value = entry.code;
+      body.scrollTop = 0;
+      copyBtn.onclick = () => copyText(entry.code, () => {
+        copyBtn.textContent = '已复制';
+        setTimeout(() => { copyBtn.textContent = '复制全部'; }, 1500);
+      });
+      downloadBtn.onclick = () => downloadCode(entry);
+      if (activeItem) activeItem.classList.remove('active');
+      activeItem = item;
+      if (item) item.classList.add('active');
+    };
+
+    let currentScope = null;
+    entries.forEach(entry => {
+      if (entry.scopeLabel !== currentScope) {
+        currentScope = entry.scopeLabel;
+        const group = document.createElement('div');
+        group.className = 'hzy-code-group';
+        group.textContent = currentScope;
+        group.title = currentScope;
+        list.appendChild(group);
+      }
+      const item = document.createElement('div');
+      item.className = 'hzy-code-item';
+      const name = entry.key === 'BehindCode' ? '后台' : entry.key === 'NewJsCode' ? '前端' : entry.key;
+      const seg = entry.total > 1 ? ' 第' + (entry.index + 1) + '/' + entry.total + '段' : '';
+      item.textContent = name + seg + ' · ' + entry.code.length + ' 字符' +
+        (entry.scopes.length > 1 ? ' · ×' + entry.scopes.length : '');
+      if (entry.scopes.length > 1) {
+        item.title = '同一份代码出现于：' + entry.scopes.join(' | ');
+      }
+      item.addEventListener('click', () => select(entry, item));
+      list.appendChild(item);
+    });
+
     mask.addEventListener('click', e => {
       if (e.target === mask) closeCodeModal();
     });
 
     document.body.appendChild(mask);
     codeModalEl = mask;
+    select(entries[0], list.querySelector('.hzy-code-item'));
     setTimeout(() => body.focus(), 0);
+  }
+
+  function downloadCode(entry) {
+    const ext = entry.key === 'BehindCode' ? 'cs' : entry.key === 'NewJsCode' ? 'js' : 'txt';
+    const base = String(entry.scopeLabel || 'code').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 60);
+    const filename = base + (entry.total > 1 ? '_' + (entry.index + 1) : '') + '.' + ext;
+    const blob = new Blob([entry.code], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function closeCodeModal() {
@@ -482,19 +603,19 @@
       /**
        * 查询结果不是一次渲染完的：一个表单里可能有多个 BehindCode 字段，
        * 后渲染的字段在固定 3 秒时往往还没进 DOM，所以这里每秒重试；
-       * editContent 幂等，重复调用不会重复插入 textarea。
+       * 登记是幂等的，内容不变时只会刷新时间戳。
        */
       formatCodeWhenReady(attempt = 0) {
         // 连续点按钮时不要叠加多条轮询链
         if (attempt === 0) {
           if (this._codePollTimer) clearTimeout(this._codePollTimer);
-          clearCodeEntries(); // 新一次查询：先清掉上一次留下的图标
+          clearCodeEntries(); // 新一次查询：先清掉上一次留下的代码
         }
         this._codePollTimer = setTimeout(() => {
           const behind = this.formatBehindCode(attempt === 0);
           const js = this.formatNewJsCode(attempt === 0);
-          // 结果面板可能在我们插入之后才最终重绘（框被冲掉），
-          // 所以固定多轮询几轮，内容没变时 editContent 不会重复插入
+          // 结果面板可能在第一次登记之后才最终重绘（DOM 整体换新），
+          // 所以固定多轮询几轮；内容没变时 syncCodeEntries 只刷新 seenAt
           if (attempt < 8) {
             this.formatCodeWhenReady(attempt + 1);
           } else if (!behind && !js) {
@@ -669,10 +790,52 @@
         return usable.reduce((a, b) => (b.innerText.length > a.innerText.length ? b : a));
       },
       /**
-       * 把所有 key 对应的代码登记到右侧悬浮面板：每个字段一段代码，一个小图标。
-       * 不再往结果页里塞 textarea —— 值容器本身就有几万字符，
-       * 塞进去会排到内容末尾，页面上根本看不到。
-       * 方法幂等：内容没变时不会重建图标。
+       * 从同一行里读 DisplayName / SchemaCode / ModifiedTime / ObjectId，
+       * 作为“这是哪条结果”的可读标识。从标签往上逐层找，找到就停。
+       */
+      rowScope(labelEl, index) {
+        const wanted = { displayname: 'DisplayName', schemacode: 'SchemaCode', modifiedtime: 'ModifiedTime', objectid: 'ObjectId' };
+        const meta = {};
+        let scopeEl = labelEl;
+        for (let depth = 0; depth < 6 && scopeEl; depth++) {
+          if (depth > 0) {
+            const nodes = scopeEl.querySelectorAll('span, td, th, div, p, b, strong');
+            for (let i = 0; i < nodes.length; i++) {
+              const name = this.ownText(nodes[i]).replace(/[:：]$/, '').toLowerCase();
+              if (!Object.prototype.hasOwnProperty.call(wanted, name) || meta[name]) continue;
+              const value = this.readMetaValue(nodes[i]);
+              if (value) meta[name] = value;
+            }
+            if (Object.keys(meta).length) break;
+          }
+          scopeEl = scopeEl.parentElement;
+        }
+        const parts = [];
+        if (meta.displayname) parts.push(meta.displayname);
+        if (meta.schemacode) parts.push('[' + meta.schemacode + ']');
+        if (meta.modifiedtime) parts.push(meta.modifiedtime);
+        if (meta.objectid) parts.push('objectid=' + meta.objectid);
+        return { order: index, label: parts.join(' ') || ('结果 ' + (index + 1)) };
+      },
+      // 读“标签 -> 值”的短文本，只用于 DisplayName/SchemaCode 这类字段
+      readMetaValue(labelEl) {
+        const candidates = [];
+        if (labelEl.nextElementSibling) candidates.push(labelEl.nextElementSibling);
+        if (labelEl.parentElement && labelEl.parentElement.nextElementSibling) {
+          candidates.push(labelEl.parentElement.nextElementSibling);
+        }
+        for (let i = 0; i < candidates.length; i++) {
+          const text = (candidates[i].innerText || '').replace(/\u00a0/g, ' ').trim();
+          if (!text) continue;
+          return text.split('\n')[0].trim().slice(0, 80);
+        }
+        return '';
+      },
+      /**
+       * 把一条结果里的代码段登记到右侧面板。
+       * 结果可能有多个标签（多行 formSetting），每条都按自己的行标识登记，
+       * 相同代码会自动去重并记录出现在几条结果里。
+       * 解码按值容器的 innerHTML 缓存，轮询时内容没变就不重复解码。
        */
       editContent(key, verbose) {
         const labels = this.findLabelElements(key);
@@ -690,7 +853,14 @@
             return;
           }
 
-          const blocks = this.splitCodeBlocks(this.decodeCodeHtml(codeEl.innerHTML));
+          const raw = codeEl.innerHTML;
+          let cached = CODE_BLOCK_CACHE.get(codeEl);
+          if (!cached || cached.raw !== raw) {
+            cached = { raw, blocks: this.splitCodeBlocks(this.decodeCodeHtml(raw)) };
+            CODE_BLOCK_CACHE.set(codeEl, cached);
+          }
+          const blocks = cached.blocks;
+
           detail.blocks = blocks.map(block => block.length);
           detail.head = blocks.length ? JSON.stringify(blocks[0].slice(0, 40)) : '';
           if (!blocks.length) {
@@ -698,19 +868,26 @@
             return;
           }
 
-          syncCodeEntries(key, blocks);
+          let scope = SCOPE_CACHE.get(labelEl);
+          if (!scope) {
+            scope = this.rowScope(labelEl, index);
+            SCOPE_CACHE.set(labelEl, scope);
+          }
+          detail.scope = scope.label;
+
+          syncCodeEntries(key, blocks, scope);
           detail.result = '已登记 ' + blocks.length + ' 段';
           handled++;
         });
 
         if (verbose) {
-          console.log('[代码展开] ' + key + '：标签命中 ' + labels.length + ' 处，已登记 ' + handled + ' 处');
+          console.log('[代码展开] ' + key + '：标签命中 ' + labels.length + ' 处，已登记 ' + handled + ' 处，共 ' + CODE_ENTRIES.size + ' 段（去重后）');
         }
         if (verbose && details.length) {
           console.groupCollapsed('[代码展开] ' + key + ' 明细');
           details.forEach(d => {
             console.log('#' + d.index, '标签', d.label, '| 值容器', d.codeEl,
-              '| 结果', d.result,
+              '| 结果行', d.scope || '(未识别)', '| 结果', d.result,
               d.blocks ? '| 段长度 ' + d.blocks.join(',') : '',
               d.head || '');
           });
@@ -882,9 +1059,86 @@
     background: #1d6fb8;
     color: #fff;
   }
+  .hzy-code-content {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .hzy-code-list {
+    width: 320px;
+    flex: none;
+    overflow-y: auto;
+    border-right: 1px solid #e5e5e5;
+    background: #fafbfc;
+    padding: 6px 0;
+  }
+  .hzy-code-group {
+    padding: 8px 12px 4px;
+    font-size: 12px;
+    color: #888;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border-top: 1px solid #eef0f2;
+  }
+  .hzy-code-group:first-child {
+    border-top: 0;
+  }
+  .hzy-code-item {
+    padding: 6px 12px 6px 22px;
+    font-size: 12px;
+    color: #333;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hzy-code-item:hover {
+    background: #eef4fb;
+  }
+  .hzy-code-item.active {
+    background: #1d6fb8;
+    color: #fff;
+  }
+  .hzy-code-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .hzy-code-subhead {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+    border-bottom: 1px solid #e5e5e5;
+    font-size: 12px;
+  }
+  .hzy-code-subhead .hzy-sub-title {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #555;
+  }
+  .hzy-code-subhead button {
+    padding: 4px 12px;
+    border: 1px solid #1d6fb8;
+    border-radius: 4px;
+    background: #fff;
+    color: #1d6fb8;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .hzy-code-subhead button:hover {
+    background: #1d6fb8;
+    color: #fff;
+  }
   .hzy-code-body {
     flex: 1;
     width: 100%;
+    min-height: 0;
     border: 0;
     outline: none;
     resize: none;
