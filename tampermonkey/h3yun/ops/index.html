@@ -211,6 +211,11 @@
         text: "",
         approachingExp:false,
         loading: false,
+        //剩余多少秒时提前续期
+        renewThreshold: 300,
+        //登录失败后重新尝试的间隔（毫秒）
+        loginCooldown: 30000,
+        lastLoginAttempt: 0,
         type:"db",
         client: null,
         message: '',
@@ -306,60 +311,86 @@
 
     },
     methods: {
-      //弹窗框界面自动登录 10s后自动关闭
+      //从 token 字符串中解析过期时间（毫秒）
+      getTokenExpire(value) {
+        try {
+          const payload = value.slice(0, value.indexOf("."));
+          const base64 = payload.replace(/-/g, "+").replace(/_/g, "/");
+          const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+          const exp = JSON.parse(window.atob(padded)).exp;
+          return exp ? exp * 1000 : 0;
+        } catch (e) {
+          console.log("解析 token 过期时间失败:", e);
+          return 0;
+        }
+      },
+      //弹窗框界面自动登录
       async AutoLogin() {
-        if (!this.loading) {
-          this.loading = true;
-          // Create the popup box
-          const popup = document.createElement("div");
-          popup.id = "popup";
+        if (this.loading) {
+          return;
+        }
+        //失败后按 loginCooldown 间隔重试，避免每秒都打登录接口
+        if (Date.now() - this.lastLoginAttempt < this.loginCooldown) {
+          return;
+        }
+        this.loading = true;
+        this.lastLoginAttempt = Date.now();
+
+        // Create the popup box
+        const popup = document.createElement("div");
+        popup.id = "popup";
+        popup.style.display = "none";
+        popup.className = "modal";
+        popup.innerHTML = "<div class='modal-content'><p>正在登录</p></div>";
+
+        // Add the popup box to the document
+        document.body.appendChild(popup);
+
+        // Show the popup box
+        popup.style.display = "block";
+
+        // Close the popup box after 3 seconds
+        setTimeout(function () {
           popup.style.display = "none";
-          popup.className = "modal";
-          popup.innerHTML = "<div class='modal-content'><p>正在登录</p></div>";
-
-          // Add the popup box to the document
-          document.body.appendChild(popup);
-
-          // Show the popup box
-          popup.style.display = "block";
-
-          // Close the popup box after 10 seconds
-          setTimeout(function () {
-            popup.style.display = "none";
+          if (popup.parentNode) {
             document.body.removeChild(popup);
-          }, 3000);
+          }
+        }, 3000);
 
-          const username = sessionStorage.getItem("username");
-          const password = sessionStorage.getItem("password");
-          debugger;
-          const result = await fetch(new Request('https://dataquery.h3yun.net/api/sessions/'), {
+        const username = sessionStorage.getItem("username");
+        const password = sessionStorage.getItem("password");
+
+        try {
+          if (!username || !password) {
+            console.warn("未缓存账号密码（需先在本标签页的登录页点击登录），无法自动登录");
+            return;
+          }
+          const res = await fetch(new Request('https://dataquery.h3yun.net/api/sessions/'), {
             method: 'post',
             headers: {
               'Content-Type': 'application/json;charset=utf-8'
             },
             body: JSON.stringify({ "remember_me": true, "code": username, "password": password })
-          }).then(res => {
-            console.log(res);
-            res.json().then((data) => {
-              console.log(data);
-              const newtoken = JSON.stringify({ value: data.result.token, expire: 1698917919306 });
-              console.log(newtoken);
-              localStorage.setItem("pro__Access-Token", newtoken);
-              this.loading = false;
-
-              return data;
-            }).catch((err) => {
-              console.log(err);
-            })
-
-          })
-            .catch(error => {
-              console.log('出错了:', error);
-            })
-
-
+          });
+          console.log(res);
+          if (!res.ok) {
+            throw new Error("登录请求失败: " + res.status);
+          }
+          const data = await res.json();
+          console.log(data);
+          if (!data || !data.result || !data.result.token) {
+            throw new Error("登录响应中没有 token");
+          }
+          const token = data.result.token;
+          const newtoken = JSON.stringify({ value: token, expire: this.getTokenExpire(token) });
+          console.log(newtoken);
+          localStorage.setItem("pro__Access-Token", newtoken);
+        } catch (error) {
+          console.log('出错了:', error);
+        } finally {
+          //无论成功失败都释放锁，失败后由 loginCooldown 控制重试节奏
+          this.loading = false;
         }
-
       },
       listenResponse(){
         const observer = new PerformanceObserver((list) => {
@@ -381,44 +412,39 @@
         observer.observe({ entryTypes: ['resource'] });
       },
       showOnesLink() {
-        const token = JSON.parse(localStorage.getItem("pro__Access-Token"));
-        if (token != null) {
-          const expire = JSON.parse(window.atob(token.value.slice(0, token.value.indexOf(".")))).exp * 1000;
-          const timespan = (expire - Date.now()) / 1000;
-          var d1 = new Date(expire);
-          var d2 = new Date(Date.now());
-
-          //页面加载时设置需要倒计时的秒数，计算小时
-          var hour = parseInt(timespan / 3600);
-
-          //计算分钟
-          var min = parseInt((timespan % 3600) / 60);
-
-          //计算秒
-          var second = parseInt((timespan % 3600) % 60);
-
-          //写入页面显示
-          this.text = "token到期时间" + d1.toLocaleString() + "，剩余" + hour + "时" + min + "分" + second + "秒"; 
-          if(hour<1){
-            this.approachingExp=true;
-          }
-          if (timespan < 0) {
-            if (!this.loading) {
-              this.AutoLogin();
-
-            }
-          }
-
-        }
-        else {
-          if (!this.loading) {
-            this.AutoLogin();
-          }
+        let token = null;
+        try {
+          token = JSON.parse(localStorage.getItem("pro__Access-Token"));
+        } catch (e) {
+          token = null;
         }
 
+        const expire = token && token.value ? this.getTokenExpire(token.value) : 0;
+        if (!expire) {
+          this.approachingExp = false;
+          this.text = "未找到有效 token";
+          this.AutoLogin();
+          return;
+        }
+
+        const timespan = (expire - Date.now()) / 1000;
+        const d1 = new Date(expire);
+
+        //计算小时、分钟、秒
+        const hour = parseInt(timespan / 3600);
+        const min = parseInt((timespan % 3600) / 60);
+        const second = parseInt((timespan % 3600) % 60);
+
+        //写入页面显示
+        this.text = "token到期时间" + d1.toLocaleString() + "，剩余" + hour + "时" + min + "分" + second + "秒";
+        this.approachingExp = timespan < 3600;
+
+        //剩余不足 renewThreshold 秒就提前续期，避免过期后请求失败的窗口
+        if (timespan < this.renewThreshold) {
+          this.AutoLogin();
+        }
       },
       handleChange(key, ...arguments) {
-        debugger;
         let map = {};
         arguments.map(item => {
           const keys = Object.keys(item);
